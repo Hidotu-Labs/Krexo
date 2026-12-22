@@ -1,117 +1,133 @@
 # Krexo v1.2.3
 
-Krexo is a high-performance x86_64 bootloader for BIOS and UEFI. It uses a request-based protocol to pass system information to the kernel, allowing for a decoupled architecture where the kernel defines its requirements via ELF sections just like limine lol.
-
-## Major Changes in v1.2.x
-- **Added DTB and 4-level paging support**: With this the kernel can automatically enable paging and dtb with only a request!
-- **SMP Support**: Finished SMP Support
+Krexo is an x86-64 bootloader for legacy BIOS and UEFI. Kernels use the native
+Krexo request protocol to receive system information at boot.
 
 ## Features
 
-- **Dual-Mode Boot**: Supports legacy BIOS (VBE) and modern UEFI (GOP) with high-resolution graphics.
-- **Interactive Menu**: Fully configurable boot menu with automatic countdown and custom themes.
-- **Protocol Support**:
-  - **Native Krexo**: A request-based interface declarations via ELF sections.
-- **Boot volume**: BIOS reads FAT32 through its firmware boot drive. UEFI opens the volume that loaded Krexo. The disk image supports MBR and GPT.
-- **Memory Safety**: No-flicker UI using partial redraws (dirty stripes).
+- Boots from MBR and GPT images. BIOS reads FAT32 through the firmware boot
+  drive, and UEFI opens the volume that loaded Krexo.
+- Validates ELF images and reserves their load segments before copying them
+  into memory.
+- Provides a themed boot menu with a countdown, editable kernel arguments, and
+  a text fallback when VBE or GOP graphics are unavailable.
+- Reports load errors and returns to the menu so another entry can be selected.
+- Passes framebuffer, memory map, command line, ACPI RSDP, DTB, paging mode,
+  and CPU topology information through native requests. Supports four-level
+  paging, a higher-half direct map (HHDM), and secondary CPU startup.
 
-## Roadmap
+## Build and run
 
-Currently We are targetting:
+The build uses GNU Make, Git, NASM, the `x86_64-elf` GCC and binutils toolchain,
+Clang, LLD, and `xxd`. The first UEFI build fetches the pinned
+[EDK2 submodule](.gitmodules) if its headers are missing.
 
-- **Multiboot2 Support**: Implementation of the Multiboot2 protocol for broader kernel interoperability.
-- **Linux-Boot**: Direct support for loading Linux kernels (bzImage) and initrd.
-- **Limine-Protocol**: Direct support for Limine protocol requests (Framebuffer, Memory Map, HHDM, etc.).
-- **Advanced Filesystems**: Adding read support for EXT4 and ISO9660.
-- **Security**: UEFI Secure Boot support and signature verification.
-
-## Directory Structure
-
-- `src/bios/`: 16-bit Stage 1 and 32-bit Stage 2 loaders.
-- `src/uefi/`: 64-bit EFI application.
-- `src/common/`: Shared logic for filesystems, protocols, and rendering.
-- `include/`: Common headers for bootloader and kernel.
-- `kernel/`: Sample kernel built as `kernel.elf`.
-
-## Build
-
-### Dependencies
-- Toolchain: `nasm`, `x86_64-elf-gcc`, `clang`, `lld-link`
-- Emulation: `qemu-system-x86_64`, `OVMF`
-
-The first UEFI build (including plain `make`) uses Git to fetch the pinned EDK2 submodule into `lib/edk2` if its headers are missing. Subsequent builds reuse the local headers.
-
-### Execution
-
-**BIOS**:
-```bash
-make clean && make run_bios
+```sh
+make -j
 ```
 
-**UEFI**:
-```bash
-make clean && make run_uefi
+This builds `boot.bin`, `boot.efi`, and the sample `kernel.elf`. To boot in QEMU,
+install `qemu-system-x86_64`, OVMF for UEFI, mtools, and `sfdisk`.
+
+| Firmware | MBR | GPT |
+| --- | --- | --- |
+| BIOS | `make run_bios` | `make run_bios DISK_LAYOUT=gpt` |
+| UEFI | `make run_uefi` | `make run_uefi DISK_LAYOUT=gpt` |
+
+Set `OVMF_PATH=/path/to/OVMF.fd` if the Makefile does not find your firmware
+image. The UEFI run target uses VirtIO by default. Set `UEFI_DISK_INTERFACE=ide`
+for an OVMF build without VirtIO block support.
+
+### Create a standalone disk image
+
+```sh
+make
+mkdir -p build
+DISK_LAYOUT=gpt DISK_IMG=build/krexo-gpt.img bash scripts/mkdisk.sh
 ```
 
-The UEFI QEMU target uses VirtIO for faster disk reads. For an OVMF build
-without VirtIO block support, use `make run_uefi UEFI_DISK_INTERFACE=ide`.
+The GPT image contains a BIOS boot partition for stage 2 and a FAT32 EFI
+System Partition for `BOOTX64.EFI`, `krexo.conf`, and the kernel. Generated
+images and the BIOS loader use 512-byte logical sectors.
 
-## Disk images
+## Configure the menu
 
-The run targets default to MBR. Use `make run_bios DISK_LAYOUT=gpt` or
-`make run_uefi DISK_LAYOUT=gpt` to try GPT. The GPT image has a BIOS boot
-partition for stage 2 and a FAT32 EFI System Partition for the kernel, config,
-and UEFI application. The generated images and the BIOS loader use 512-byte
-logical sectors.
+Edit [`krexo.conf`](krexo.conf) before building the disk image. Each entry starts
+with `:` followed by its display name. `KERNEL_PATH` points to the kernel on the
+boot volume, and `CMDLINE` supplies its arguments. `TIMEOUT` sets the automatic
+boot delay in seconds. Set it to `0` to wait for a selection.
 
-## Boot recovery
+```ini
+TIMEOUT=5
 
-If a selected kernel fails to load or its Krexo requests cannot be fulfilled,
-the menu shows the entry, kernel path, and reason. The countdown pauses so you
-can choose another entry, such as `Krexo Rescue`, or press Enter to retry.
+:Krexo Standard
+    KERNEL_PATH=kernel.elf
+    CMDLINE=verbose debug=1
 
-If VBE or GOP graphics are unavailable, Krexo uses BIOS VGA text mode or the
-UEFI text console. Arrow keys, Enter, and command-line editing work in both
-menus.
+:Krexo Rescue
+    KERNEL_PATH=kernel.elf
+    CMDLINE=rescue_mode
+```
 
-## Boot tests
+Use the arrow keys to select an entry, **Enter** to boot, and **E** to edit its
+arguments for the current boot. If a kernel fails to load or its native requests
+cannot be fulfilled, Krexo shows the failed entry, kernel path, and reason. The
+countdown pauses so you can choose another entry or press **Enter** to retry.
 
-Run `make test-boot` to boot a temporary disk image headlessly under both SeaBIOS
-and OVMF. The test kernel checks framebuffer and memory-map handoff, kernel page
-reservations, BSS zeroing, command-line delivery, HHDM access, and startup of a
-second CPU before reporting `BOOT_OK`. Both firmware paths also test recovery from
-a truncated ELF, a missing file, and an unsupported protocol revision, then
-select and boot Rescue in the graphical and text menus. A two-disk test boots
-the GPT VirtIO image on both firmware paths with each disk order.
+## Native kernel protocol
 
-The target uses Python 3, QEMU, OVMF, mtools, and sfdisk. Set
-`OVMF_PATH=/path/to/OVMF.fd` if your firmware image is elsewhere.
+Krexo loads static x86-64 ELF executables whose load segments have matching
+physical and virtual addresses in available memory below 4 GiB. The sample
+kernel links at 2 MiB. Use the linker's `--defsym=KREXO_KERNEL_BASE=...` option
+with [the sample linker script](kernel/linker.ld) to set another fixed address.
 
-## Performance
-
-Run `make benchmark` to measure boot menu rendering and check the output against the stock theme. See [benchmark results and scoring](benchmark/README.md).
-
-## Kernel Specification
-
-The native loader accepts static x86-64 ELF executables with identity-linked
-load segments in available memory below 4 GiB. The sample kernel links at
-2 MiB to leave the former 16 MiB address available to firmware. For another
-fixed address, set `KREXO_KERNEL_BASE` with the linker's `--defsym` option.
-
-The kernel specifies requirements using structures in the `.krexo_requests` ELF section (Native) or via Limine tags.
+Place native request structures in the `.krexo_requests` ELF section and keep
+that section in a loadable segment. See the
+[sample kernel](kernel/main.c) for the request markers and
+[`requests.h`](include/common/requests.h) for the request and response types.
 
 ```c
 #include <common/requests.h>
 
-__attribute__((section(".krexo_requests")))
+__attribute__((used, section(".krexo_requests")))
 volatile krexo_fb_request_t fb_request = {
-    .header = { 
+    .header = {
         .magic = { KREXO_REQUEST_MAGIC_0, KREXO_REQUEST_MAGIC_1 },
-        .id = KREXO_FB_REQUEST_ID, 
-        .response = 0 
-    }
+        .id = KREXO_FB_REQUEST_ID,
+        .response = 0,
+    },
 };
 ```
 
-On handover, the `response` pointer will contain the address of the fulfilled hardware information.
+Krexo enters the kernel in 64-bit mode and passes a pointer to
+[`krexo_boot_info_t`](include/common/boot_info.h) using the System V AMD64
+calling convention. At handoff, Krexo fills `fb_request.header.response` with the address of the
+framebuffer response. In text mode the response has a zero framebuffer address
+and zero dimensions.
 
+## Tests and benchmarks
+
+- `make test-boot` uses Python 3 to run headless SeaBIOS and OVMF tests. It covers
+  kernel handoff, ELF rejection, graphical and text menu recovery, and GPT
+  boot with two disks connected in either order.
+- `make benchmark` measures the shared menu renderer and verifies its framebuffer
+  output. See the [benchmark methodology and results](benchmark/README.md).
+
+## Source layout
+
+| Path | Contents |
+| --- | --- |
+| [`src/boot/bios/`](src/boot/bios) | 16-bit stage 1, 32-bit stage 2, and firmware disk reads |
+| [`src/boot/uefi/`](src/boot/uefi) | 64-bit EFI application |
+| [`src/common/`](src/common) | ELF loading, FAT32, native requests, and menu rendering |
+| [`include/common/`](include/common) | Shared headers and kernel handoff structures |
+| [`kernel/`](kernel) | Sample and boot-test kernels |
+| [`scripts/`](scripts) | Disk image builder and QEMU tests |
+
+## Roadmap
+
+- Native boot modules and initrd handoff
+- UEFI chainloading
+- Multiboot2, Linux `bzImage`, and Limine protocol support
+- ext4 and ISO9660 support
+- UEFI Secure Boot integration
