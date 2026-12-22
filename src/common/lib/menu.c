@@ -1,4 +1,4 @@
-#include <common/config.h>
+#include <common/menu.h>
 #include <common/fb.h>
 #include <common/keys.h>
 #include <common/kprint.h>
@@ -20,8 +20,8 @@ static void menu_draw_centered(krexo_fb_t *fb, int y, const char *str,
 }
 
 static void menu_repair_rect(krexo_fb_t *fb, krexo_config_t *config, uint8_t *bg_data, int x, int y, int w, int h, int box_x, int box_y, int box_w, int box_h, uint8_t opacity) {
-  // Clear with solid background color first
-  krexo_fb_fill_rect(fb, x, y, w, h, config->background_color);
+  if (!krexo_bmp_supported(bg_data))
+    krexo_fb_fill_rect(fb, x, y, w, h, config->background_color);
 
   if (bg_data) {
     krexo_fb_draw_image_rect(fb, bg_data, x, y, w, h);
@@ -41,8 +41,31 @@ static void menu_repair_rect(krexo_fb_t *fb, krexo_config_t *config, uint8_t *bg
   }
 }
 
-void menu_draw(krexo_fb_t *fb, krexo_config_t *config, int selected,
-               int timeout, uint8_t *bg_data, int force_redraw) {
+// Publish completed rows only, so a scanout cannot catch the background
+// restoration or blending passes between two selection states.
+static void present_rect(krexo_fb_t *screen, krexo_fb_t *frame,
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  if (x >= frame->width || y >= frame->height) return;
+  if (w > frame->width - x) w = frame->width - x;
+  if (h > frame->height - y) h = frame->height - y;
+  uint32_t bytes = frame->bpp / 8;
+  for (uint32_t row = y; row < y + h; row++) {
+    uintptr_t offset = row * frame->pitch + x * bytes;
+    uintptr_t dst = (uintptr_t)screen->base + offset;
+    uintptr_t src = (uintptr_t)frame->base + offset;
+    uintptr_t count = w * bytes;
+    if (count % 4 == 0) {
+      count /= 4;
+      __asm__ volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(count) : : "memory");
+    } else {
+      __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(count) : : "memory");
+    }
+  }
+}
+
+static void render_menu(krexo_fb_t *fb, krexo_config_t *config, int selected,
+                        int timeout, uint8_t *bg_data, int force_redraw,
+                        krexo_fb_t *screen) {
   static uint32_t last_bg = 0xFFFFFFFF;
   static uint8_t *last_bg_data = NULL;
   static int last_selected = -1;
@@ -53,10 +76,13 @@ void menu_draw(krexo_fb_t *fb, krexo_config_t *config, int selected,
   int box_x = (fb->width - box_w) / 2;
   int box_y = (fb->height - box_h) / 2 - 40;
 
-  if (config->background_color != last_bg || bg_data != last_bg_data ||
-      force_redraw) {
-    // Solid clear for the entire background
-    krexo_fb_fill_rect(fb, 0, 0, fb->width, fb->height, config->background_color);
+  int full = force_redraw || config->background_color != last_bg || bg_data != last_bg_data;
+  int previous = last_selected;
+  int timeout_changed = timeout != last_timeout;
+  if (full) {
+    // A scaled BMP overwrites the whole screen.
+    if (!krexo_bmp_supported(bg_data))
+      krexo_fb_fill_rect(fb, 0, 0, fb->width, fb->height, config->background_color);
 
     if (bg_data) {
       krexo_fb_draw_image(fb, bg_data);
@@ -111,15 +137,81 @@ void menu_draw(krexo_fb_t *fb, krexo_config_t *config, int selected,
     }
     last_timeout = timeout;
   }
+
+  if (!screen) return;
+  if (full) {
+    present_rect(screen, fb, 0, 0, fb->width, fb->height);
+    return;
+  }
+  if (selected != previous) {
+    for (int i = 0; i < config->count; i++) {
+      if (i == previous || i == selected)
+        present_rect(screen, fb, box_x + 10, entry_y_start + i * 45 - 8, box_w - 20, 32);
+    }
+  }
+  if (timeout_changed)
+    present_rect(screen, fb, box_x + 20, box_y + box_h - 30, box_w - 40, 20);
 }
 
-static void menu_edit_entry(krexo_fb_t *fb, krexo_config_t *config,
-                            int entry_idx,
-                            int (*get_key)(void), void (*delay_ms)(int), uint8_t *bg_data) {
+void menu_draw(krexo_fb_t *fb, krexo_config_t *config, int selected,
+               int timeout, uint8_t *bg_data, int force_redraw) {
+  render_menu(fb, config, selected, timeout, bg_data, force_redraw, NULL);
+}
+
+static void draw_error_line(krexo_fb_t *fb, uint32_t *y, const char *text,
+                            uint32_t foreground, uint32_t background) {
+  char line[128];
+  if (fb->width <= 32)
+    return;
+  size_t columns = (fb->width - 32) / 8;
+  if (columns >= sizeof(line))
+    columns = sizeof(line) - 1;
+  do {
+    size_t len = 0;
+    while (len < columns && *text)
+      line[len++] = *text++;
+    line[len] = 0;
+    krexo_fb_fill_rect(fb, 0, *y, fb->width, 18, background);
+    krexo_fb_draw_string(fb, 16, *y + 1, line, foreground);
+    *y += 18;
+  } while (*text && *y < fb->height);
+}
+
+static void draw_boot_error(krexo_fb_t *fb, const krexo_config_t *config,
+                            const krexo_boot_entry_t *entry, const char *error) {
+  uint32_t y = 0;
+  char title[80], path[144];
+  ksprintf(title, "Boot failed: %s", entry->name);
+  ksprintf(path, "Kernel: %s", entry->kernel_path);
+  draw_error_line(fb, &y, title, config->ui_menu_title, config->ui_menu_bg);
+  draw_error_line(fb, &y, path, config->ui_menu_text, config->ui_menu_bg);
+  draw_error_line(fb, &y, error, config->ui_menu_text, config->ui_menu_bg);
+}
+
+static void draw_text_menu(const krexo_menu_view_t *view,
+                           const krexo_config_t *config, int selected,
+                           int timeout, const char *error) {
+  view->clear_text();
+  kprintf("KREXO BOOT MANAGER (text mode)\n\n");
+  if (error) {
+    const krexo_boot_entry_t *entry = &config->entries[selected];
+    kprintf("Boot failed: %s\nKernel: %s\n%s\n\n", entry->name,
+            entry->kernel_path, error);
+  }
+  for (int i = 0; i < config->count; i++)
+    kprintf("%c %s\n", i == selected ? '>' : ' ', config->entries[i].name);
+  kprintf("\nUP/DOWN: select  ENTER: boot  E: edit  S: setup\n");
+  if (timeout > 0)
+    kprintf("Automatic boot in %ds\n", timeout);
+}
+
+static void menu_edit_entry(const krexo_menu_view_t *view, krexo_config_t *config,
+                            int entry_idx, int (*get_key)(void), void (*delay_ms)(int)) {
+  krexo_fb_t *fb = view->fb;
   krexo_boot_entry_t *entry = &config->entries[entry_idx];
   char buffer[256];
   int pos = 0;
-  while (entry->cmdline[pos] && pos < 255) {
+  while (pos < 255 && entry->cmdline[pos]) {
     buffer[pos] = entry->cmdline[pos];
     pos++;
   }
@@ -127,33 +219,39 @@ static void menu_edit_entry(krexo_fb_t *fb, krexo_config_t *config,
 
   int last_pos = -1;
 
-  int y = fb->height - 180;
-  int box_x = fb->width / 8;
+  int y = fb ? (int)fb->height - 180 : 0;
+  int box_x = fb ? fb->width / 8 : 0;
   int box_y = y - 10;
-  int box_w = fb->width * 6 / 8;
+  int box_w = fb ? fb->width * 6 / 8 : 0;
   int box_h = 100;
 
   while (1) {
     if (pos != last_pos) {
-      if (last_pos == -1) {
-        // Initial Full Draw of the editor box
-        krexo_fb_draw_rect_transparent(fb, box_x, box_y, box_w, box_h, config->ui_menu_bg, 220);
-        krexo_fb_draw_rect_outline(fb, box_x, box_y, box_w, box_h, config->ui_menu_help);
-        krexo_fb_draw_string(fb, box_x + 20, y + 3, "EDIT COMMAND LINE:", config->ui_menu_text_sel);
-        krexo_fb_draw_string(fb, box_x + 20, y + 61, "[ENTER] Save Changes    [ESC] Discard", config->ui_menu_help);
+      if (!fb) {
+        view->clear_text();
+        kprintf("Edit command line: %s\n\n> %s_\n\n"
+                "ENTER: save  ESC: discard\n", entry->name, buffer);
       } else {
-        // Partial Update: Repair only the edit line area
-        menu_repair_rect(fb, config, bg_data, box_x + 20, y + 32, box_w - 40, 20, box_x, box_y, box_w, box_h, 220);
+        if (last_pos == -1) {
+          // Initial Full Draw of the editor box
+          krexo_fb_draw_rect_transparent(fb, box_x, box_y, box_w, box_h, config->ui_menu_bg, 220);
+          krexo_fb_draw_rect_outline(fb, box_x, box_y, box_w, box_h, config->ui_menu_help);
+          krexo_fb_draw_string(fb, box_x + 20, y + 3, "EDIT COMMAND LINE:", config->ui_menu_text_sel);
+          krexo_fb_draw_string(fb, box_x + 20, y + 61, "[ENTER] Save Changes    [ESC] Discard", config->ui_menu_help);
+        } else {
+          // Partial Update: Repair only the edit line area
+          menu_repair_rect(fb, config, view->background, box_x + 20, y + 32, box_w - 40, 20, box_x, box_y, box_w, box_h, 220);
+        }
+
+        char display[300];
+        ksprintf(display, "> %s ", buffer);
+        int dlen = 0;
+        while (display[dlen]) dlen++;
+        display[dlen] = '_';
+        display[dlen + 1] = 0;
+
+        krexo_fb_draw_string(fb, box_x + 20, y + 32, display, config->ui_menu_text);
       }
-
-      char display[300];
-      ksprintf(display, "> %s ", buffer);
-      int dlen = 0;
-      while (display[dlen]) dlen++;
-      display[dlen] = '_';
-      display[dlen + 1] = 0;
-
-      krexo_fb_draw_string(fb, box_x + 20, y + 32, display, config->ui_menu_text);
       last_pos = pos;
     }
 
@@ -180,52 +278,73 @@ static void menu_edit_entry(krexo_fb_t *fb, krexo_config_t *config,
   }
 }
 
-int menu_loop(krexo_fb_t *fb, krexo_config_t *config, int (*get_key)(void),
-              void (*delay_ms)(int), uint8_t *bg_data) {
-  int selected = 0;
+int menu_select(const krexo_menu_view_t *view, krexo_config_t *config,
+                int (*get_key)(void), void (*delay_ms)(int), int selected,
+                const char *error) {
+  krexo_fb_t *fb = view->fb;
+  krexo_fb_t frame;
+  if (fb) {
+    frame = *fb;
+    if (view->back_buffer)
+      frame.base = (uintptr_t)view->back_buffer;
+  }
   int timeout_ms = config->timeout * 1000;
-  int cancel_timeout = (config->timeout == 0);
+  int cancel_timeout = error || config->timeout == 0;
 
   int last_selected = -1;
   int last_display_sec = -1;
 
   while (1) {
     int display_sec = cancel_timeout ? 0 : (timeout_ms + 999) / 1000;
-
-    // ONLY draw if state changed
-    if (selected != last_selected || display_sec != last_display_sec ||
-        last_selected == -2) {
-      menu_draw(fb, config, selected, display_sec, bg_data,
-                (last_selected == -2));
+    if (selected != last_selected || display_sec != last_display_sec) {
+      if (fb) {
+        render_menu(&frame, config, selected, display_sec, view->background,
+                    last_selected < 0, view->back_buffer ? fb : NULL);
+        if (error)
+          draw_boot_error(fb, config, &config->entries[selected], error);
+      } else {
+        draw_text_menu(view, config, selected, display_sec, error);
+      }
       last_selected = selected;
       last_display_sec = display_sec;
     }
 
-    // Poll for key for up to 100ms
-    for (int p = 0; p < 10; p++) {
-      int key = get_key();
-      if (key != 0) {
-        cancel_timeout = 1;
-        if (key == KREXO_KEY_UP) {
-          selected = (selected > 0) ? selected - 1 : config->count - 1;
-        } else if (key == KREXO_KEY_DOWN) {
-          selected = (selected < config->count - 1) ? selected + 1 : 0;
-        } else if (key == KREXO_KEY_ENTER) {
-          return selected;
-        } else if (key == KREXO_KEY_EDIT) {
-          menu_edit_entry(fb, config, selected, get_key, delay_ms, bg_data);
-          last_selected = -2; // Force redraw and flag as forced
-        } else if (key == KREXO_KEY_SETUP) {
-          return -2;
-        }
-        break; // State changed, exit polling inner loop to redraw
+    int key = get_key();
+    if (key != KREXO_KEY_NONE) {
+      cancel_timeout = 1;
+      if (key == KREXO_KEY_ENTER)
+        return selected;
+      if (key == KREXO_KEY_SETUP)
+        return -2;
+      if (error && (key == KREXO_KEY_UP || key == KREXO_KEY_DOWN ||
+                    key == KREXO_KEY_EDIT || key == KREXO_KEY_ESC)) {
+        error = NULL;
+        last_selected = -1;
       }
-      delay_ms(10);
-      if (!cancel_timeout) {
-        timeout_ms -= 10;
-        if (timeout_ms <= 0)
-          return 0; // Default boot
+      if (key == KREXO_KEY_UP) {
+        selected = (selected > 0) ? selected - 1 : config->count - 1;
+      } else if (key == KREXO_KEY_DOWN) {
+        selected = (selected < config->count - 1) ? selected + 1 : 0;
+      } else if (key == KREXO_KEY_EDIT) {
+        menu_edit_entry(view, config, selected, get_key, delay_ms);
+        last_selected = -1;
       }
+      continue;
+    }
+
+    delay_ms(10);
+    if (!cancel_timeout) {
+      timeout_ms -= 10;
+      if (timeout_ms <= 0)
+        return selected;
     }
   }
+}
+
+int menu_loop(krexo_fb_t *fb, krexo_config_t *config, int (*get_key)(void),
+              void (*delay_ms)(int), uint8_t *bg_data, void *back_buffer) {
+  const krexo_menu_view_t view = {
+      .fb = fb, .background = bg_data, .back_buffer = back_buffer,
+  };
+  return menu_select(&view, config, get_key, delay_ms, 0, NULL);
 }

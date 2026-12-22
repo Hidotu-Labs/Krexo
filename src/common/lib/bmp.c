@@ -25,12 +25,21 @@ typedef struct {
 } __attribute__((packed)) bmp_info_header_t;
 #pragma pack(pop)
 
+int krexo_bmp_supported(const uint8_t *data) {
+  if (!data || data[0] != 'B' || data[1] != 'M') return 0;
+  const bmp_info_header_t *info = (const void *)(data + sizeof(bmp_file_header_t));
+  return (info->bpp == 24 || info->bpp == 32) &&
+         info->width && info->width <= (INT32_MAX - 3) / 4 &&
+         info->height && info->height != 0x80000000u;
+}
+
 void krexo_fb_draw_bmp_rect(krexo_fb_t *fb, uint8_t *data, uint32_t x_start, uint32_t y_start, uint32_t w, uint32_t h) {
   bmp_file_header_t *file_header = (bmp_file_header_t *)data;
   bmp_info_header_t *info_header = (bmp_info_header_t *)(data + sizeof(bmp_file_header_t));
 
-  if (file_header->type != 0x4D42) return;
-  if (info_header->bpp != 24 && info_header->bpp != 32) return;
+  if (!krexo_bmp_supported(data) || x_start >= fb->width || y_start >= fb->height) return;
+  if (w > fb->width - x_start) w = fb->width - x_start;
+  if (h > fb->height - y_start) h = fb->height - y_start;
 
   int bmp_w = (int)info_header->width;
   int bmp_h = (int)info_header->height;
@@ -41,32 +50,33 @@ void krexo_fb_draw_bmp_rect(krexo_fb_t *fb, uint8_t *data, uint32_t x_start, uin
   int bpp = (int)info_header->bpp / 8;
   int row_size = (bmp_w * bpp + 3) & ~3;
 
-  int off_x = ((int)fb->width - bmp_w) / 2;
-  int off_y = ((int)fb->height - bmp_h) / 2;
+  // Reuse source byte offsets across rows. Bound stack use even on wide displays.
+  uint32_t offsets[1024];
+  for (uint32_t left = x_start; left < x_start + w; ) {
+    uint32_t count = x_start + w - left;
+    if (count > 1024) count = 1024;
+    for (uint32_t i = 0; i < count; i++)
+      offsets[i] = ((uintptr_t)(left + i) * bmp_w / fb->width) * bpp;
 
-  // Drawing loop with scaling to screen resolution
-  for (uint32_t y = y_start; y < y_start + h && y < fb->height; y++) {
-    // In UEFI (64-bit), we use 64-bit products to be extra safe against overflow
-    // In BIOS (32-bit), we stick to 32-bit to avoid __udivdi3
-#if defined(__x86_64__)
-    uint32_t src_y = (uint32_t)(((uint64_t)y * bmp_h) / fb->height);
-#else
-    uint32_t src_y = (y * (uint32_t)bmp_h) / fb->height;
-#endif
-
-    int bmp_row = is_top_down ? (int)src_y : (bmp_h - 1 - (int)src_y);
-    uint8_t *row_ptr = pixels + (bmp_row * row_size);
-    
-    for (uint32_t x = x_start; x < x_start + w && x < fb->width; x++) {
-#if defined(__x86_64__)
-      uint32_t src_x = (uint32_t)(((uint64_t)x * bmp_w) / fb->width);
-#else
-      uint32_t src_x = (x * (uint32_t)bmp_w) / fb->width;
-#endif
-      uint8_t *p = row_ptr + (src_x * bpp);
-      // Simplify logic: use put_pixel for color format handling to ensure reliability across all modes
-      krexo_fb_put_pixel(fb, x, y, (p[2] << 16) | (p[1] << 8) | p[0]);
+    for (uint32_t y = y_start; y < y_start + h; y++) {
+      uint32_t src_y = (uintptr_t)y * bmp_h / fb->height;
+      if (!is_top_down) src_y = bmp_h - 1 - src_y;
+      const uint8_t *row = pixels + (uintptr_t)src_y * row_size;
+      if (fb->bpp == 32) {
+        uint32_t *dst = (uint32_t *)((uintptr_t)fb->base + y * fb->pitch) + left;
+        int swap = fb->format == KREXO_FB_FORMAT_RGBX_8888;
+        for (uint32_t i = 0; i < count; i++) {
+          const uint8_t *p = row + offsets[i];
+          dst[i] = (p[swap ? 0 : 2] << 16) | (p[1] << 8) | p[swap ? 2 : 0];
+        }
+      } else {
+        for (uint32_t i = 0; i < count; i++) {
+          const uint8_t *p = row + offsets[i];
+          krexo_fb_put_pixel(fb, left + i, y, (p[2] << 16) | (p[1] << 8) | p[0]);
+        }
+      }
     }
+    left += count;
   }
 }
 

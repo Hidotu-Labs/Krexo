@@ -2,8 +2,9 @@ ENTRY(kernel_main)
 
 SECTIONS
 {
-    /* Kernel base address: 16MB */
-    . = 0x1000000;
+    /* Default kernel base address: 2 MiB. */
+    PROVIDE(KREXO_KERNEL_BASE = 0x200000);
+    . = KREXO_KERNEL_BASE;
 
     .text :
     {
@@ -15,7 +16,7 @@ SECTIONS
         *(.rodata)
     }
 
-    .krexo_requests :
+    .krexo_requests ALIGN(0x1000) :
     {
         KEEP(*(.krexo_requests_start))
         KEEP(*(.krexo_requests))

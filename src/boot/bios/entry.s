@@ -2,6 +2,8 @@
 extern stage2_main
 global _start
 
+section .text.entry
+
 _start:
     ; At this point, the stack looks like:
     ; [esp + 4]: The boot drive pushed by Stage 1

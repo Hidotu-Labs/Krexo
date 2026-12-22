@@ -38,6 +38,9 @@ typedef struct {
 typedef struct {
   uint64_t entry_count;
   krexo_mmap_entry_t *entries; // Definitions from mmap.h
+#if UINTPTR_MAX == UINT32_MAX
+  uint32_t entries_high;
+#endif
 } krexo_mmap_response_t;
 
 typedef struct {
@@ -85,7 +88,10 @@ typedef struct {
 typedef struct {
   uint64_t cpu_count;
   uint32_t bsp_lapic_id;
-  krexo_smp_info_t *cpus;
+  _Alignas(8) krexo_smp_info_t *cpus;
+#if UINTPTR_MAX == UINT32_MAX
+  uint32_t cpus_high;
+#endif
 } krexo_smp_response_t;
 
 typedef struct {

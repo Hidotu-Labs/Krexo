@@ -59,7 +59,10 @@ trampoline64:
     ; We are in 64-bit mode!
     cli
     
-    ; Simple spinlock for now
+    ; Record that this AP reached long mode before parking.
+    lock inc dword [abs 0x4504]
+
+    ; Park until the kernel takes control.
 .park:
     hlt
     jmp .park

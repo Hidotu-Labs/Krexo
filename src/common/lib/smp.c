@@ -35,6 +35,7 @@ void smp_wakeup_aps(krexo_smp_info_t *cpus, uint32_t count,
 
   // 2. Set the CR3 value for APs at 0x4500 (Expected by trampoline.s)
   *(uint32_t *)0x4500 = pml4;
+  *(volatile uint32_t *)SMP_TRAMPOLINE_STARTED = 0;
 
   // 3. Send INIT and SIPI to each AP
   for (uint32_t i = 0; i < count; i++) {
@@ -59,5 +60,5 @@ void smp_wakeup_aps(krexo_smp_info_t *cpus, uint32_t count,
     delay(1);
   }
 
-  kprintf("[SMP] All APs initialized.\n");
+  kprintf("[SMP] Startup IPIs sent.\n");
 }

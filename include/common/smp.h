@@ -4,6 +4,8 @@
 #include <common/requests.h>
 #include <stdint.h>
 
+#define SMP_TRAMPOLINE_STARTED 0x4504
+
 #define LAPIC_BASE 0xFEE00000
 #define LAPIC_ICR_LOW 0x300
 #define LAPIC_ICR_HIGH 0x310

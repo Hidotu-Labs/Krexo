@@ -89,8 +89,36 @@ static void *k_memset(void *s, int c, uint32_t n) {
   return s;
 }
 
+#define TEXT_COLUMNS 80
+#define TEXT_ROWS 25
+
+static volatile uint16_t *const text_video = (void *)0xb8000;
+static unsigned int text_cell;
+static int text_enabled;
+
+static void bios_text_clear(void) {
+  text_enabled = 1;
+  text_cell = 0;
+  for (unsigned int i = 0; i < TEXT_COLUMNS * TEXT_ROWS; i++)
+    text_video[i] = 0x0720;
+}
+
 void debug_putc(char c) {
   __asm__ volatile("outb %0, $0xE9" : : "a"((uint8_t)c));
+  if (!text_enabled)
+    return;
+  if (c == '\n') {
+    text_cell += TEXT_COLUMNS - text_cell % TEXT_COLUMNS;
+  } else {
+    text_video[text_cell++] = 0x0700 | (uint8_t)c;
+  }
+  if (text_cell >= TEXT_COLUMNS * TEXT_ROWS) {
+    for (unsigned int i = 0; i < TEXT_COLUMNS * (TEXT_ROWS - 1); i++)
+      text_video[i] = text_video[i + TEXT_COLUMNS];
+    text_cell = TEXT_COLUMNS * (TEXT_ROWS - 1);
+    for (unsigned int i = text_cell; i < TEXT_COLUMNS * TEXT_ROWS; i++)
+      text_video[i] = 0x0720;
+  }
 }
 
 void debug_print(const char *s) {
@@ -124,116 +152,197 @@ void setup_long_mode_paging() {
   pml4[256] = (uint32_t)(uintptr_t)pdpt | 0x03;
 }
 
+// Only use ranges covered by conventional E820 memory. Treat overlapping
+// reserved descriptors as authoritative.
+static krexo_mmap_entry_t *usable_range(krexo_mmap_t *mmap, uint64_t base,
+                                       uint64_t length) {
+  if (base >= 0x100000000ULL || length > 0x100000000ULL - base)
+    return NULL;
+
+  krexo_mmap_entry_t *usable = NULL;
+  for (size_t i = 0; i < mmap->count; i++) {
+    krexo_mmap_entry_t *region = &mmap->entries[i];
+    uint64_t end = region->base + region->length;
+    if (end <= base || region->base >= base + length)
+      continue;
+    if (region->type != KREXO_MEM_CONVENTIONAL)
+      return NULL;
+    if (region->base <= base && end >= base + length)
+      usable = region;
+  }
+  return usable;
+}
+
+static int reserve_kernel_pages(void *context, uint64_t base, uint64_t length,
+                                int reserve) {
+  // The BIOS reservations are applied to a working copy of E820, which the
+  // caller discards on failure.
+  if (!reserve)
+    return 0;
+  krexo_mmap_t *mmap = context;
+  krexo_mmap_entry_t *region = usable_range(mmap, base, length);
+  if (!region)
+    return -1;
+
+  uint64_t end = base + length;
+  uint64_t region_end = region->base + region->length;
+  size_t before = base > region->base;
+  size_t after = end < region_end;
+  if (mmap->capacity - mmap->count < before + after)
+    return -1;
+
+  size_t index = region - mmap->entries;
+  for (size_t i = mmap->count; i > index + 1; i--)
+    mmap->entries[i - 1 + before + after] = mmap->entries[i - 1];
+  mmap->count += before + after;
+
+  krexo_mmap_entry_t original = *region;
+  if (before)
+    region++->length = base - original.base;
+  *region = original;
+  region->base = base;
+  region->length = length;
+  region->type = KREXO_MEM_RESERVED;
+  if (after) {
+    region[1] = original;
+    region[1].base = end;
+    region[1].length = region_end - end;
+  }
+  return 0;
+}
+
+static const char *bios_boot_entry(const krexo_boot_entry_t *entry,
+                                   krexo_fb_t *fb, krexo_mmap_t *mmap,
+                                   void *temp_buffer) {
+  uint32_t cluster, size;
+  uint64_t staging = (uintptr_t)temp_buffer;
+  if (fat32_find_file(entry->kernel_path, &cluster, &size) != 0)
+    return "Kernel file not found";
+  if (!size)
+    return "Kernel file is empty";
+  if (!usable_range(mmap, staging, size))
+    return "Not enough memory to stage the kernel";
+  if (fat32_read_file(cluster, temp_buffer, size) != 0)
+    return "Cannot read the kernel file";
+
+  static krexo_mmap_entry_t boot_entries[128];
+  krexo_mmap_t boot_map = *mmap;
+  boot_map.entries = boot_entries;
+  boot_map.capacity = sizeof(boot_entries) / sizeof(*boot_entries);
+  for (size_t i = 0; i < mmap->count; i++)
+    boot_entries[i] = mmap->entries[i];
+
+  void *dtb_ptr = NULL;
+  uint32_t dtb_cluster, dtb_size;
+  const uint64_t dtb_base = 0x4000000;
+  if (fat32_find_file("dtb.bin", &dtb_cluster, &dtb_size) == 0 &&
+      dtb_size && staging + size <= dtb_base &&
+      usable_range(mmap, dtb_base, dtb_size)) {
+    if (fat32_read_file(dtb_cluster, (void *)(uintptr_t)dtb_base, dtb_size) == 0 &&
+        reserve_kernel_pages(&boot_map, dtb_base, dtb_size, 1) == 0)
+      dtb_ptr = (void *)(uintptr_t)dtb_base;
+  }
+
+  krexo_elf_image_t image;
+  const char *error = krexo_elf_load(temp_buffer, size, reserve_kernel_pages,
+                                     &boot_map, &image);
+  if (error)
+    return error;
+
+  krexo_boot_info_t *boot_info = (krexo_boot_info_t *)0x1000;
+  boot_info->magic = KREXO_BOOT_MAGIC;
+  k_memcpy(&boot_info->fb, fb, sizeof(*fb));
+  boot_info->mmap_base = (uintptr_t)boot_map.entries;
+  boot_info->mmap_entries = boot_map.count;
+
+  error = requests_handle(&image, fb, &boot_map, entry->cmdline, PML4_ADDR,
+                          dtb_ptr);
+  if (error)
+    return error;
+  kprintf("[BOOT] Jumping to %s\n", entry->name);
+  switch_to_long_mode(PML4_ADDR, (uint32_t)image.entry, (uint32_t)boot_info);
+  __builtin_unreachable();
+}
+
+static void bios_reboot(void) {
+  // Try the keyboard controller, then triple fault if the reset did not take.
+  for (unsigned int attempt = 0; attempt < 100000; attempt++) {
+    if (!(inb(0x64) & 2)) {
+      __asm__ volatile("outb %0, $0x64" : : "a"((uint8_t)0xFE));
+      break;
+    }
+  }
+  __asm__ volatile("lidt %0; int $3" : : "m"((uint16_t[3]){0, 0, 0}));
+  for (;;) __asm__ volatile("cli; hlt");
+}
+
 void stage2_main(uint32_t boot_drive) {
   setup_long_mode_paging();
 
-  krexo_fb_t fb;
-  if (krexo_fb_init(&fb) != 0) {
-    debug_print("ERROR: VBE Init failed! No hardware info.\n");
-    while (1)
-      ;
-  }
+  krexo_fb_t fb = {0};
+  int has_fb = krexo_fb_init(&fb) == 0;
+  if (!has_fb)
+    bios_text_clear();
 
-  krexo_fb_fill_rect(&fb, 0, 0, fb.width, fb.height, 0x1a1a1a);
-
-  krexo_mmap_t mmap;
-  krexo_mmap_init(&mmap);
+  const char *fatal_error = "Memory map unavailable";
+  krexo_mmap_t mmap = {0};
+  if (krexo_mmap_init(&mmap) != 0)
+    goto halt;
 
   krexo_disk_t disk;
-  debug_print("Initializing disk...\n");
-  if (bios_disk_init(&disk, (uint8_t)boot_drive) == 0) {
-    debug_print("FAT32 Init...\n");
-    if (fat32_init(&disk) == 0) {
-      // Parse Config
-      krexo_config_t config;
-      uint32_t conf_cluster, conf_size;
-      debug_print("Searching for krexo.conf...\n");
-      if (fat32_find_file("krexo.conf", &conf_cluster, &conf_size) == 0) {
-        debug_print("Reading krexo.conf...\n");
-        void *conf_buf = (void *)0x3000000;
-        fat32_read_file(conf_cluster, conf_buf, conf_size);
-        config_parse(conf_buf, &config);
-      } else {
-        config.count = 1;
-        k_memcpy(config.entries[0].name, "BIOS Default", 13);
-        k_memcpy(config.entries[0].kernel_path, "kernel.elf", 11);
-      }
+  fatal_error = "Boot disk unavailable";
+  if (bios_disk_init(&disk, (uint8_t)boot_drive) != 0 || fat32_init(&disk) != 0)
+    goto halt;
 
-      // Load Background Image if specified
-      uint8_t *bg_buffer = NULL;
-      if (config.background_image_path[0]) {
-        uint32_t bg_cluster, bg_size;
-        if (fat32_find_file(config.background_image_path, &bg_cluster,
-                            &bg_size) == 0) {
-          bg_buffer = (uint8_t *)0x3800000; // Load to high memory
-          fat32_read_file(bg_cluster, bg_buffer, bg_size);
-        }
-      }
-
-      // INTERACTIVE MENU
-      int selected_idx =
-          menu_loop(&fb, &config, bios_get_key, bios_delay_ms, bg_buffer);
-
-      if (selected_idx == -2) {
-        // Pulse reset line via keyboard controller
-        while (inb(0x64) & 2)
-          ;
-        __asm__ volatile("outb %0, $0x64" : : "a"((uint8_t)0xFE));
-        // Fallback: Triple fault
-        __asm__ volatile("lidt %0" : : "m"((uint16_t[3]){0, 0, 0}));
-        __asm__ volatile("int $3");
-        while (1)
-          ;
-      }
-
-      krexo_boot_entry_t *entry = &config.entries[selected_idx];
-
-      uint32_t cluster, size;
-      if (fat32_find_file(entry->kernel_path, &cluster, &size) == 0) {
-        void *temp_buffer = (void *)0x2000000;
-        fat32_read_file(cluster, temp_buffer, size);
-
-        Elf64_Ehdr *ehdr = (Elf64_Ehdr *)temp_buffer;
-        Elf64_Phdr *phdr = (Elf64_Phdr *)((uint8_t *)temp_buffer + ehdr->phoff);
-
-        for (int i = 0; i < ehdr->phnum; i++) {
-          if (phdr[i].type == PT_LOAD) {
-            k_memcpy((void *)(uintptr_t)phdr[i].paddr,
-                     (uint8_t *)temp_buffer + phdr[i].offset, phdr[i].filesz);
-            if (phdr[i].memsz > phdr[i].filesz) {
-              k_memset((void *)(uintptr_t)(phdr[i].paddr + phdr[i].filesz), 0,
-                       phdr[i].memsz - phdr[i].filesz);
-            }
-          }
-        }
-
-        krexo_boot_info_t *boot_info = (krexo_boot_info_t *)0x1000;
-        boot_info->magic = KREXO_BOOT_MAGIC;
-        k_memcpy(&boot_info->fb, &fb, sizeof(fb));
-        boot_info->mmap_base = 0x5000;
-        boot_info->mmap_entries = mmap.count;
-
-        // Try to load a DTB file if it exists
-        void *dtb_ptr = NULL;
-        uint32_t dtb_cluster, dtb_size;
-        if (fat32_find_file("dtb.bin", &dtb_cluster, &dtb_size) == 0) {
-          dtb_ptr = (void *)0x4000000; // Load to high memory
-          fat32_read_file(dtb_cluster, dtb_ptr, dtb_size);
-        }
-
-        // Handle requests (Native Krexo protocol)
-        requests_handle((void *)0x1000000, 0x100000, &fb, &mmap, entry->cmdline,
-                        PML4_ADDR, dtb_ptr);
-
-        debug_print("Jumping to ");
-        debug_print(entry->name);
-        debug_print("...\n");
-        switch_to_long_mode(PML4_ADDR, (uint32_t)ehdr->entry,
-                            (uint32_t)boot_info);
-      }
-    }
+  krexo_config_t config;
+  k_memset(&config, 0, sizeof(config));
+  uint32_t conf_cluster, conf_size;
+  char *conf_buf = (void *)0x3000000;
+  if (fat32_find_file("krexo.conf", &conf_cluster, &conf_size) == 0 &&
+      conf_size < 4096 && usable_range(&mmap, (uintptr_t)conf_buf, conf_size + 1) &&
+      fat32_read_file(conf_cluster, conf_buf, conf_size) == 0) {
+    conf_buf[conf_size] = 0;
+    config_parse(conf_buf, &config);
+  }
+  if (!config.count) {
+    config_parse("", &config);
+    config.count = 1;
+    k_memcpy(config.entries[0].name, "BIOS Default", 13);
+    k_memcpy(config.entries[0].kernel_path, "kernel.elf", 11);
   }
 
-  while (1)
-    ;
+  krexo_menu_view_t menu = {
+      .fb = has_fb ? &fb : NULL,
+      .clear_text = bios_text_clear,
+  };
+  uint32_t bg_cluster, bg_size;
+  if (has_fb && config.background_image_path[0] &&
+      fat32_find_file(config.background_image_path, &bg_cluster, &bg_size) == 0 &&
+      bg_size && usable_range(&mmap, 0x3800000, bg_size) &&
+      fat32_read_file(bg_cluster, (void *)0x3800000, bg_size) == 0)
+    menu.background = (void *)0x3800000;
+
+  // The menu can reuse the staging buffer between boot attempts.
+  void *temp_buffer = (void *)0x2000000;
+  if (has_fb && fb.size <= 0x1000000 && usable_range(&mmap, (uintptr_t)temp_buffer, fb.size))
+    menu.back_buffer = temp_buffer;
+
+  int selected = 0;
+  const char *error = NULL;
+  for (;;) {
+    selected = menu_select(&menu, &config, bios_get_key, bios_delay_ms, selected, error);
+    if (selected == -2)
+      bios_reboot();
+    const krexo_boot_entry_t *entry = &config.entries[selected];
+    error = bios_boot_entry(entry, &fb, &mmap, temp_buffer);
+    kprintf("[BOOT] Boot failed: %s (%s): %s\n", entry->name, entry->kernel_path, error);
+  }
+
+halt:
+  kprintf("[BOOT] %s\n", fatal_error);
+  if (has_fb) {
+    krexo_fb_fill_rect(&fb, 0, 0, fb.width, fb.height, 0x1a1a1a);
+    krexo_fb_draw_string(&fb, 16, 16, fatal_error, 0xff0000);
+  }
+  for (;;) __asm__ volatile("cli; hlt");
 }

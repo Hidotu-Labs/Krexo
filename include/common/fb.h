@@ -14,7 +14,7 @@ typedef struct {
   uint32_t pitch;
   uint32_t format;
   uint32_t bpp;
-  uint64_t size;
+  _Alignas(8) uint64_t size;
 } krexo_fb_t;
 
 int krexo_fb_init(krexo_fb_t *fb);
@@ -36,6 +36,7 @@ void krexo_fb_draw_string(krexo_fb_t *fb, uint32_t x, uint32_t y,
 void krexo_fb_draw_string_shadow(krexo_fb_t *fb, uint32_t x, uint32_t y,
                                  const char *str, uint32_t color,
                                  uint32_t shadow_color);
+int krexo_bmp_supported(const uint8_t *data);
 void krexo_fb_draw_bmp_rect(krexo_fb_t *fb, uint8_t *data, uint32_t x_start, uint32_t y_start, uint32_t w, uint32_t h);
 void krexo_fb_draw_bmp(krexo_fb_t *fb, uint8_t *data);
 void krexo_fb_draw_png_rect(krexo_fb_t *fb, uint8_t *data, uint32_t x_start, uint32_t y_start, uint32_t w, uint32_t h);

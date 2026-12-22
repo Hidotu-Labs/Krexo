@@ -25,6 +25,12 @@ uint32_t krexo_fb_get_pixel(krexo_fb_t *fb, uint32_t x, uint32_t y) {
   return 0;
 }
 
+static inline uint32_t native_color(const krexo_fb_t *fb, uint32_t color) {
+  if (fb->format == KREXO_FB_FORMAT_RGBX_8888)
+    return (color & 0xFF00FF00) | ((color & 0xFF) << 16) | ((color >> 16) & 0xFF);
+  return color;
+}
+
 void krexo_fb_put_pixel(krexo_fb_t *fb, uint32_t x, uint32_t y,
                         uint32_t color) {
   if (x >= fb->width || y >= fb->height)
@@ -33,13 +39,7 @@ void krexo_fb_put_pixel(krexo_fb_t *fb, uint32_t x, uint32_t y,
   if (fb->bpp == 32) {
     uint32_t *pixel = (uint32_t *)((uint8_t *)fb->base + y * fb->pitch + x * 4);
 
-    if (fb->format == KREXO_FB_FORMAT_RGBX_8888) {
-      uint8_t r = (color >> 16) & 0xFF;
-      uint8_t b = color & 0xFF;
-      color = (color & 0xFF00FF00) | (b << 16) | r;
-    }
-
-    *pixel = color;
+    *pixel = native_color(fb, color);
   } else if (fb->bpp == 24) {
     uint8_t *pixel = (uint8_t *)fb->base + y * fb->pitch + x * 3;
     if (fb->format == KREXO_FB_FORMAT_BGRX_8888) {
@@ -56,9 +56,16 @@ void krexo_fb_put_pixel(krexo_fb_t *fb, uint32_t x, uint32_t y,
 
 void krexo_fb_fill_rect(krexo_fb_t *fb, uint32_t x, uint32_t y, uint32_t w,
                         uint32_t h, uint32_t color) {
-  for (uint32_t row = y; row < y + h && row < fb->height; row++) {
-    for (uint32_t col = x; col < x + w && col < fb->width; col++) {
-      krexo_fb_put_pixel(fb, col, row, color);
+  if (x >= fb->width || y >= fb->height) return;
+  if (w > fb->width - x) w = fb->width - x;
+  if (h > fb->height - y) h = fb->height - y;
+  uint32_t value = native_color(fb, color);
+  for (uint32_t row = y; row < y + h; row++) {
+    if (fb->bpp == 32) {
+      uint32_t *dst = (uint32_t *)((uintptr_t)fb->base + row * fb->pitch) + x;
+      for (uint32_t i = 0; i < w; i++) dst[i] = value;
+    } else {
+      for (uint32_t i = 0; i < w; i++) krexo_fb_put_pixel(fb, x + i, row, color);
     }
   }
 }
@@ -92,11 +99,7 @@ void krexo_fb_draw_gradient(krexo_fb_t *fb, uint32_t color_top,
 
     uint32_t color = (r << 16) | (g << 8) | b;
 
-    // Optimize: Draw a horizontal line directly if we had a hline function,
-    // but for now let's just fill
-    for (uint32_t x = 0; x < fb->width; x++) {
-      krexo_fb_put_pixel(fb, x, y, color);
-    }
+    krexo_fb_fill_rect(fb, 0, y, fb->width, 1, color);
   }
 }
 
@@ -174,23 +177,30 @@ void krexo_fb_draw_noise_bg(krexo_fb_t *fb, uint32_t base_color) {
 void krexo_fb_draw_rect_transparent(krexo_fb_t *fb, uint32_t x, uint32_t y,
                                     uint32_t w, uint32_t h, uint32_t color,
                                     uint8_t opacity) {
-  // Fixed-point blending (approximate)
-  uint8_t r_src = (color >> 16) & 0xFF;
-  uint8_t g_src = (color >> 8) & 0xFF;
-  uint8_t b_src = color & 0xFF;
+  if (fb->bpp != 32) {
+    // get_pixel returns black in other modes.
+    uint32_t r = ((color >> 16) & 255) * opacity >> 8;
+    uint32_t g = ((color >> 8) & 255) * opacity >> 8;
+    uint32_t b = (color & 255) * opacity >> 8;
+    krexo_fb_fill_rect(fb, x, y, w, h, (r << 16) | (g << 8) | b);
+    return;
+  }
+  if (x >= fb->width || y >= fb->height) return;
+  if (w > fb->width - x) w = fb->width - x;
+  if (h > fb->height - y) h = fb->height - y;
 
-  for (uint32_t row = y; row < y + h && row < fb->height; row++) {
-    for (uint32_t col = x; col < x + w && col < fb->width; col++) {
-      uint32_t bg = krexo_fb_get_pixel(fb, col, row);
-      uint8_t r_bg = (bg >> 16) & 0xFF;
-      uint8_t g_bg = (bg >> 8) & 0xFF;
-      uint8_t b_bg = bg & 0xFF;
-
-      uint8_t r = (r_src * opacity + r_bg * (255 - opacity)) >> 8;
-      uint8_t g = (g_src * opacity + g_bg * (255 - opacity)) >> 8;
-      uint8_t b = (b_src * opacity + b_bg * (255 - opacity)) >> 8;
-
-      krexo_fb_put_pixel(fb, col, row, (r << 16) | (g << 8) | b);
+  // Blend red and blue together. Each weighted sum fits in its 16-bit lane.
+  color = native_color(fb, color);
+  const uint32_t rb = (color & 0xFF00FF) * opacity;
+  const uint32_t g = (color & 0x00FF00) * opacity;
+  const uint32_t inv = 255 - opacity;
+  for (uint32_t row = y; row < y + h; row++) {
+    uint32_t *dst = (uint32_t *)((uintptr_t)fb->base + row * fb->pitch) + x;
+    for (uint32_t i = 0; i < w; i++) {
+      uint32_t bg = dst[i];
+      uint32_t mixed_rb = (rb + (bg & 0xFF00FF) * inv) >> 8;
+      uint32_t mixed_g = (g + (bg & 0x00FF00) * inv) >> 8;
+      dst[i] = (mixed_rb & 0xFF00FF) | (mixed_g & 0x00FF00);
     }
   }
 }

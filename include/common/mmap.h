@@ -23,7 +23,7 @@ typedef struct {
   uint64_t base;           // Physical base address
   uint64_t length;         // Length in bytes
   krexo_mem_type_t type;   // Memory type
-  uint64_t flags;          // Additional attributes
+  _Alignas(8) uint64_t flags;          // Additional attributes
 } krexo_mmap_entry_t;
 
 // Memory map descriptor

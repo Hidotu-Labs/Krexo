@@ -36,9 +36,10 @@ void uefi_init_debug(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
 }
 
 void debug_putc(char c) {
+    outb(0xe9, (UINT8)c);
     serial_putc(c);
     
-    if (!gST) return;
+    if (!gST || !gST->ConOut) return;
     
     CHAR16 buf[2];
     buf[0] = (CHAR16)c;

@@ -1,59 +1,76 @@
 #include <Uefi.h>
+#include <stdint.h>
+#include <Guid/FileInfo.h>
+#include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
-#include <common/disk.h>
-#include <common/kprint.h>
 
 extern EFI_BOOT_SERVICES *gBS;
 static EFI_FILE_PROTOCOL *gRoot = NULL;
 
-static UINTN uefi_strlen(const char *str) {
-  UINTN len = 0;
-  while (str[len])
-    len++;
-  return len;
-}
+EFI_STATUS uefi_disk_init(EFI_HANDLE image_handle) {
+  EFI_GUID loaded_image_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+  EFI_LOADED_IMAGE_PROTOCOL *image;
+  EFI_STATUS status = gBS->HandleProtocol(image_handle, &loaded_image_guid,
+                                          (void **)&image);
+  if (EFI_ERROR(status))
+    return status;
+  if (!image->DeviceHandle)
+    return EFI_NO_MEDIA;
 
-int uefi_disk_init(krexo_disk_t *disk) {
-  EFI_STATUS status;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
   EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
-
-  // Locate the filesystem protocol
-  status = gBS->LocateProtocol(&fs_guid, NULL, (void **)&fs);
-  if (EFI_ERROR(status)) {
-    kprintf("UEFI: No FAT32 filesystem protocol found\n");
-    return -1;
-  }
-
-  // Open the root directory
-  status = fs->OpenVolume(fs, &gRoot);
-  if (EFI_ERROR(status)) {
-    kprintf("UEFI: Failed to open volume\n");
-    return -1;
-  }
-
-  disk->drive_id = 0;
-  disk->read_sectors = NULL;
-  return 0;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs;
+  status = gBS->HandleProtocol(image->DeviceHandle, &fs_guid, (void **)&fs);
+  if (EFI_ERROR(status))
+    return status;
+  return fs->OpenVolume(fs, &gRoot);
 }
 
-int uefi_read_file(const char *filename, void *buffer, UINTN *size) {
+EFI_STATUS uefi_read_file(const char *filename, UINTN limit, void **buffer,
+                          UINTN *size) {
   if (!gRoot)
-    return -1;
+    return EFI_NOT_READY;
 
   CHAR16 name16[256];
   UINTN i = 0;
-  for (i = 0; filename[i] && i < 255; i++)
+  for (; i < 255 && filename[i]; i++)
     name16[i] = (CHAR16)filename[i];
   name16[i] = 0;
 
   EFI_FILE_PROTOCOL *file = NULL;
   EFI_STATUS status = gRoot->Open(gRoot, &file, name16, EFI_FILE_MODE_READ, 0);
   if (EFI_ERROR(status))
-    return -1;
+    return status;
 
-  status = file->Read(file, size, buffer);
+  EFI_GUID info_guid = EFI_FILE_INFO_ID;
+  struct {
+    EFI_FILE_INFO info;
+    CHAR16 extra_name[255];
+  } info;
+  UINTN info_size = sizeof(info);
+  status = file->GetInfo(file, &info_guid, &info_size, &info);
+  if (EFI_ERROR(status))
+    goto close;
+  if ((info.info.Attribute & EFI_FILE_DIRECTORY) || info.info.FileSize > limit) {
+    status = EFI_BAD_BUFFER_SIZE;
+    goto close;
+  }
+
+  *size = (UINTN)info.info.FileSize;
+  // File buffers are staging data, reclaimable after the kernel handoff.
+  status = gBS->AllocatePool(EfiBootServicesData, *size + 1, buffer);
+  if (EFI_ERROR(status))
+    goto close;
+
+  UINTN read_size = *size;
+  status = file->Read(file, &read_size, *buffer);
+  if (!EFI_ERROR(status) && read_size != *size)
+    status = EFI_DEVICE_ERROR;
+  if (EFI_ERROR(status))
+    gBS->FreePool(*buffer);
+  else
+    ((uint8_t *)*buffer)[*size] = 0;
+
+close:
   file->Close(file);
-
-  return EFI_ERROR(status) ? -1 : 0;
+  return status;
 }

@@ -121,15 +121,21 @@ void kernel_main() {
         if (hhdm_request.header.response) {
           krexo_hhdm_response_t *hhdm_resp = (krexo_hhdm_response_t *)hhdm_request.header.response;
           put_string(fb, 20, 105, "HHDM Response:        RECEIVED", 0xA6E3A1);
-          if (hhdm_resp->offset == 0xffff800000000000ULL) {
+          if (hhdm_resp->offset == KREXO_HHDM_OFFSET) {
             put_string(fb, 20, 125, "HHDM Offset:          0xffff800000000000", 0xA6E3A1);
           } else {
             put_string(fb, 20, 125, "HHDM Offset:          UNEXPECTED", 0xFAB387);
           }
-          // Quick verification: read phys 0x0 via HHDM
-          volatile uint32_t *hhdm_zero = (volatile uint32_t *)(hhdm_resp->offset);
-          if (*hhdm_zero != 0xDEADBEEF) { // Just proving access works
+          // Probe physical zero, then verify the identity-linked kernel's
+          // request header through its higher-half alias.
+          (void)*(volatile const uint32_t *)hhdm_resp->offset;
+          volatile const krexo_hhdm_request_t *alias =
+              (const volatile krexo_hhdm_request_t *)(hhdm_resp->offset + (uintptr_t)&hhdm_request);
+          if (alias->header.magic[0] == KREXO_REQUEST_MAGIC_0 &&
+              alias->header.response == hhdm_request.header.response) {
             put_string(fb, 20, 145, "HHDM Access Test:     OK", 0xA6E3A1);
+          } else {
+            put_string(fb, 20, 145, "HHDM Access Test:     FAILED", 0xF38BA8);
           }
         } else {
           put_string(fb, 20, 105, "HHDM Response:        MISSING", 0xF38BA8);
@@ -138,20 +144,20 @@ void kernel_main() {
         // 6. Paging Mode Status
         if (paging_request.header.response) {
           krexo_paging_mode_response_t *paging_resp = (krexo_paging_mode_response_t *)paging_request.header.response;
-          put_string(fb, 20, 145, "Paging Mode Response: RECEIVED", 0xA6E3A1);
+          put_string(fb, 20, 165, "Paging Mode Response: RECEIVED", 0xA6E3A1);
           if (paging_resp->mode == KREXO_PAGING_MODE_X86_64_4LVL) {
-            put_string(fb, 20, 165, "Mode:                 x86_64 4-Level", 0xA6E3A1);
+            put_string(fb, 20, 185, "Mode:                 x86_64 4-Level", 0xA6E3A1);
           } else {
-            put_string(fb, 20, 165, "Mode:                 UNKNOWN", 0xFAB387);
+            put_string(fb, 20, 185, "Mode:                 UNKNOWN", 0xFAB387);
           }
         } else {
-          put_string(fb, 20, 145, "Paging Mode Response: MISSING", 0xF38BA8);
+          put_string(fb, 20, 165, "Paging Mode Response: MISSING", 0xF38BA8);
         }
 
         // 7. Marker Debugging
-        put_string(fb, 20, 195, "Protocol Debug Info:", 0xFAB387);
-        put_string(fb, 40, 220, "Markers: DETECTED", 0xA6E3A1);
-        put_string(fb, 40, 245, "Scan Boundaries: SECURE", 0xA6E3A1);
+        put_string(fb, 20, 215, "Protocol Debug Info:", 0xFAB387);
+        put_string(fb, 40, 240, "Markers: DETECTED", 0xA6E3A1);
+        put_string(fb, 40, 265, "Scan Boundaries: SECURE", 0xA6E3A1);
     }
 
     while (1) {

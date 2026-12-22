@@ -7,6 +7,9 @@ SECTIONS
 
     .text :
     {
+        *(.text.entry)
+        *(.text.bios_disk)
+        ASSERT(. <= 0x10000, "BIOS disk thunk must fit below 64 KiB");
         *(.text)
     }
 
@@ -25,6 +28,8 @@ SECTIONS
         *(.bss)
         *(COMMON)
     }
+
+    ASSERT(. <= 0x20000, "Stage 2 overlaps the BIOS disk stack")
 
     /DISCARD/ :
     {

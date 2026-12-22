@@ -1,18 +1,19 @@
 [org 0x7c00]
 [bits 16]
 
+%ifndef STAGE2_LBA
+    %define STAGE2_LBA 1
+%endif
+
 ; Entry point
 start:
+    cld
     xor ax, ax
     mov ds, ax
     mov es, ax
     mov ss, ax
     mov sp, 0x7c00
     mov [BOOT_DRIVE], dl ; Save boot drive
-
-    ; Print Loading
-    mov si, msg_load
-    call print_string
 
     ; Check LBA
     mov ah, 0x41
@@ -21,12 +22,12 @@ start:
     int 0x13
     jc no_lba
 
-    ; Load Stage 2 (LBA 1, 63 sectors to 0x8000)
+    ; Load up to 64 KiB in two transfers that stay within DMA boundaries.
     mov si, dap
-    mov ah, 0x42
-    mov dl, [BOOT_DRIVE]
-    int 0x13
-    jc disk_error
+    call read_stage2
+    add word [si + 6], 0x800
+    add word [si + 8], 64
+    call read_stage2
 
     ; Setup Memory Map and VBE
     call get_mmap
@@ -59,6 +60,15 @@ init_pm:
     jmp $
 
 [bits 16]
+read_stage2:
+    mov ah, 0x42
+    mov dl, [BOOT_DRIVE]
+    push si
+    int 0x13
+    pop si
+    jc disk_error
+    ret
+
 print_string:
     lodsb
     test al, al
@@ -97,13 +107,30 @@ get_mmap:
     ret
 
 setup_vbe:
+    mov dword [0x6000], 0
     mov ax, 0x4f01
     mov cx, 0x411b
     mov di, 0x5000
     int 0x10
     cmp ax, 0x004f
-    jne .vbe_done
+    jne .text_mode
     
+    test byte [0x5000], 0x80 ; Linear framebuffer supported
+    jz .text_mode
+    cmp dword [0x5028], 0
+    je .text_mode
+    cmp word [0x5010], 0
+    je .text_mode
+    cmp word [0x5012], 0
+    je .text_mode
+    cmp word [0x5014], 0
+    je .text_mode
+
+    cmp byte [0x5019], 24
+    je .copy_mode
+    cmp byte [0x5019], 32
+    jne .text_mode
+.copy_mode:
     ; Copy mode info to 0x6000
     mov eax, [0x5028] ; LFB
     mov [0x6000], eax
@@ -125,20 +152,25 @@ setup_vbe:
     mov ax, 0x4f02
     mov bx, 0x411b
     int 0x10
+    cmp ax, 0x004f
+    je .vbe_done
+.text_mode:
+    mov dword [0x6000], 0
+    mov ax, 0x0003
+    int 0x10
 .vbe_done:
     ret
 
-msg_load db "Loading...", 13, 10, 0
 msg_err  db "Disk error!", 0
 msg_lba  db "LBA error!", 0
 
 align 16
 dap:
     db 16, 0
-    dw 127
-    dw 0x8000
-    dw 0x0000
-    dq 1
+    dw 64
+    dw 0
+    dw 0x0800
+    dq STAGE2_LBA
 
 BOOT_DRIVE db 0
 
@@ -157,5 +189,6 @@ gdt_desc:
     dw gdt_end - gdt_start - 1
     dd gdt_start
 
-times 510-($-$$) db 0
+times 440-($-$$) db 0
+times 70 db 0
 dw 0xaa55

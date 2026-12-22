@@ -7,7 +7,7 @@ switch_to_long_mode:
     ; Save initial parameters
     mov esi, [esp + 4]      ; PML4 address
     mov ebx, [esp + 8]      ; Kernel Entry point
-    mov edx, [esp + 12]     ; Boot Info
+    mov edi, [esp + 12]     ; Boot Info
 
     ; 1. Enable PAE
     mov eax, cr4
@@ -58,11 +58,15 @@ long_mode_entry:
     mov rsp, kernel_stack_top
 
     ; Pass boot_info and entry point
-    mov edi, 0x1000
+    mov edi, edi
     mov ebx, ebx
 
     ; To the Kernel!
-    jmp rbx
+    call rbx
+.halt:
+    cli
+    hlt
+    jmp .halt
 
 section .bss
 align 4096
