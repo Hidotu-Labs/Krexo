@@ -132,4 +132,19 @@ clean:
 	rm -f src/boot/bios/*.bin boot.bin boot.efi krexo_disk.img kernel.elf
 	rm -rf build/
 
--include $(UEFI_OBJS:.o=.d) $(BIOS_OBJS:.o=.d) kernel/main.d kernel/font_data.d
+.PHONY: benchmark
+benchmark:
+	$(MAKE) -C benchmark run
+
+.PHONY: test-boot
+test-boot: all build/boot-test.elf
+	python3 scripts/test-boot.py "$(OVMF_PATH)"
+
+kernel/boot-test.o: kernel/boot-test.c
+	$(CC_KERNEL) $(CFLAGS_KERNEL) -c $< -o $@
+
+build/boot-test.elf: kernel/boot-test.o kernel/linker.ld
+	mkdir -p build
+	$(LD_KERNEL) $(LDFLAGS_KERNEL) --defsym=KREXO_KERNEL_BASE=0x3000000 $< -o $@
+
+-include $(UEFI_OBJS:.o=.d) $(BIOS_OBJS:.o=.d) kernel/main.d kernel/font_data.d kernel/boot-test.d
