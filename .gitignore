@@ -1,1 +1,10 @@
-barebones/
+/kernel/*.o
+/kernel.elf
+/kernel/*.d
+/src/**/*.d
+/src/**/*.o
+/src/boot/bios/*.bin
+/boot.bin
+/boot.efi
+/build/
+/krexo_disk.img
