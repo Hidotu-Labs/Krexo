@@ -62,52 +62,59 @@ int krexo_fb_init(krexo_fb_t *fb) {
     return -1;
   }
 
-  // Set preferred mode (1024x768 if available, otherwise current)
-  UINT32 preferred_mode = gGop->Mode->Mode;
-  UINT32 target_width = 1024;
-  UINT32 target_height = 768;
-  
-  for (UINT32 i = 0; i < gGop->Mode->MaxMode; i++) {
-    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
-    UINTN info_size;
-    
-    status = gGop->QueryMode(gGop, i, &info_size, &info);
-    if (EFI_ERROR(status)) continue;
-    
-    if (info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor ||
-        info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) {
-      if (info->HorizontalResolution == target_width &&
-          info->VerticalResolution == target_height) {
+  // Keep the active linear mode when the preferred resolution is unavailable.
+  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *mode = gGop->Mode;
+  if (!mode || !mode->Info)
+    return -1;
+
+  UINT32 preferred_mode = mode->Mode;
+  int current_supported =
+      efi_to_krexo_format(mode->Info->PixelFormat) != KREXO_FB_FORMAT_INVALID;
+  if (!current_supported || mode->Info->HorizontalResolution != 1024 ||
+      mode->Info->VerticalResolution != 768) {
+    int found_fallback = current_supported;
+    for (UINT32 i = 0; i < mode->MaxMode; i++) {
+      if (i == mode->Mode)
+        continue;
+      EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
+      UINTN info_size;
+      status = gGop->QueryMode(gGop, i, &info_size, &info);
+      if (EFI_ERROR(status))
+        continue;
+
+      int supported = efi_to_krexo_format(info->PixelFormat) != KREXO_FB_FORMAT_INVALID;
+      int preferred = supported && info->HorizontalResolution == 1024 &&
+                      info->VerticalResolution == 768;
+      gBS->FreePool(info);
+      if (preferred) {
         preferred_mode = i;
         break;
       }
-      // Fallback to first valid mode if preferred not found
-      if (preferred_mode == gGop->Mode->Mode) {
+      if (supported && !found_fallback) {
         preferred_mode = i;
+        found_fallback = 1;
       }
     }
   }
 
-  // Set the mode
-  if (preferred_mode != gGop->Mode->Mode) {
+  if (preferred_mode != mode->Mode) {
     status = gGop->SetMode(gGop, preferred_mode);
-    if (EFI_ERROR(status)) {
+    if (EFI_ERROR(status))
       kprintf("GOP: Failed to set mode %d\n", preferred_mode);
-    }
+    mode = gGop->Mode;
   }
 
-  // Fill framebuffer info
-  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *mode = gGop->Mode;
-  fb->base = (uint64_t)mode->FrameBufferBase;
-  fb->size = (uint64_t)mode->FrameBufferSize;
+  krexo_fb_format_t format = efi_to_krexo_format(mode->Info->PixelFormat);
+  if (format == KREXO_FB_FORMAT_INVALID || !mode->FrameBufferBase)
+    return -1;
+
+  fb->base = mode->FrameBufferBase;
+  fb->size = mode->FrameBufferSize;
   fb->width = mode->Info->HorizontalResolution;
   fb->height = mode->Info->VerticalResolution;
   fb->pitch = mode->Info->PixelsPerScanLine * 4;
   fb->bpp = 32;
-  fb->format = efi_to_krexo_format(mode->Info->PixelFormat);
+  fb->format = format;
 
   return 0;
 }
-
-// krexo_fb_put_pixel, krexo_fb_fill_rect, and krexo_fb_print_info 
-// are now implemented in common/lib/fb.c
